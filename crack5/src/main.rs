@@ -91,9 +91,12 @@ fn brute_force(words: &[String], target: &[u8]) {
     (0..n).into_par_iter().for_each(|a| {
         if found.load(Ordering::Relaxed) { return; }
 
-        let mut buf = [0u8; 64]; // max message buffer
+        // block is the full SHA-256 padded block. Message goes in [0..55],
+        // padding (0x80 + zeros + 8-byte length) is maintained inline.
+        let mut block = [0u8; 64];
         let mut local_count: u64 = 0;
         let wa = &prepared[a];
+        let mut prev_msg_len: usize = 0;
 
         for b in 0..n {
             let wb = &prepared[b];
@@ -101,33 +104,43 @@ fn brute_force(words: &[String], target: &[u8]) {
                 if found.load(Ordering::Relaxed) { return; }
                 let wc = &prepared[c];
 
-                // Build prefix "word_a word_b word_c" once per c-loop
                 let mut prefix_len = wa.bare.len();
-                buf[..prefix_len].copy_from_slice(&wa.bare);
-                buf[prefix_len..prefix_len + wb.spaced.len()].copy_from_slice(&wb.spaced);
+                block[..prefix_len].copy_from_slice(&wa.bare);
+                block[prefix_len..prefix_len + wb.spaced.len()].copy_from_slice(&wb.spaced);
                 prefix_len += wb.spaced.len();
-                buf[prefix_len..prefix_len + wc.spaced.len()].copy_from_slice(&wc.spaced);
+                block[prefix_len..prefix_len + wc.spaced.len()].copy_from_slice(&wc.spaced);
                 prefix_len += wc.spaced.len();
 
                 for d in 0..n {
                     let wd = &prepared[d];
                     let pd_len = prefix_len + wd.spaced.len();
-                    buf[prefix_len..pd_len].copy_from_slice(&wd.spaced);
+                    block[prefix_len..pd_len].copy_from_slice(&wd.spaced);
 
                     for e in 0..n {
                         let we = &prepared[e];
                         let pe_len = pd_len + we.spaced.len();
-                        buf[pd_len..pe_len].copy_from_slice(&we.spaced);
+                        block[pd_len..pe_len].copy_from_slice(&we.spaced);
 
                         for suf in suffixes {
-                            let total_len = pe_len + suf.len();
-                            buf[pe_len..total_len].copy_from_slice(suf);
+                            let msg_len = pe_len + suf.len();
+                            block[pe_len..msg_len].copy_from_slice(suf);
+
+                            // Update padding only when message length changes
+                            if msg_len != prev_msg_len {
+                                if prev_msg_len > 0 && prev_msg_len < 56 {
+                                    block[prev_msg_len] = 0; // clear old 0x80
+                                }
+                                block[msg_len] = 0x80;
+                                block[56..64].copy_from_slice(&((msg_len as u64 * 8).to_be_bytes()));
+                                prev_msg_len = msg_len;
+                            }
 
                             // Hash lowercase
-                            let state = sha256_single_block(&buf[..total_len]);
+                            let mut state = H;
+                            compress256(&mut state, &[block]);
                             local_count += 1;
                             if check_hash(&state, target_prefix, &target_words) {
-                                let text = std::str::from_utf8(&buf[..total_len]).unwrap_or("???");
+                                let text = std::str::from_utf8(&block[..msg_len]).unwrap_or("???");
                                 println!("\nFOUND: '{}' after {:.1}s", text, start.elapsed().as_secs_f64());
                                 found.store(true, Ordering::Relaxed);
                                 return;
@@ -135,21 +148,25 @@ fn brute_force(words: &[String], target: &[u8]) {
 
                             // Capitalized first word variant
                             if let Some(cap) = wa.capitalized_first {
-                                buf[0] = cap;
-                                let state = sha256_single_block(&buf[..total_len]);
+                                block[0] = cap;
+                                let mut state = H;
+                                compress256(&mut state, &[block]);
                                 local_count += 1;
                                 if check_hash(&state, target_prefix, &target_words) {
-                                    let text = std::str::from_utf8(&buf[..total_len]).unwrap_or("???");
+                                    let text = std::str::from_utf8(&block[..msg_len]).unwrap_or("???");
                                     println!("\nFOUND: '{}' after {:.1}s", text, start.elapsed().as_secs_f64());
                                     found.store(true, Ordering::Relaxed);
                                     return;
                                 }
-                                buf[0] = wa.bare[0]; // restore
+                                block[0] = wa.bare[0];
                             } else {
                                 local_count += 1;
                             }
                         }
                     }
+                    // Clear word_e + suffix area for next d iteration
+                    for i in pd_len..56 { block[i] = 0; }
+                    prev_msg_len = 0;
                 }
             }
         }
