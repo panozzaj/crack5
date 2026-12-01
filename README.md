@@ -8,15 +8,23 @@ In a Bluesky thread about a leaked cryptography paper title, [simias posted this
 baa30e7fba2268d9eb92ffedad0dabb81ee40d402c23239ee3fdb6f09651eeb2
 ```
 
-## How it works
+## Why it's hard
 
-The search generates 5-word phrases from a vocabulary, hashes each with SHA-256, and checks for a match. Two strategies narrow the search space:
+SHA-256 has no "getting warmer" signal. Changing one character, even `.` to `?`, completely scrambles the output. The only approach is guess-and-check: hash a candidate and compare. Even with just 5 "common" words, the search space is large: 200 common words to the fifth power is 320 billion combinations, before you consider capitalization and punctuation variants.
 
-**Brute force** (`crack5/`): Try every combination of words from a 96-word common-English list. 96^5 × 8 variants (capitalization × punctuation) = 65 billion candidates. The Rust implementation uses single-block SHA-256 compression directly (messages under 55 bytes fit in one SHA-256 block, so the streaming hasher is unnecessary).
+## What didn't work
 
-**Bigram-guided** (`scripts/bigram_search.py`, then `crack5/` with `--bigram`): Only try word sequences where each consecutive pair appears together in natural English. Built from the [Tatoeba](https://tatoeba.org/) sentence corpus — extract which words follow which, then walk all valid 5-word chains. This cuts the search space from trillions to ~175 billion viable phrases.
+1. **Hand-crafted guesses** (~100K): Hundreds of skeptical/crypto-themed phrases like "it is not that easy," "you cannot crack this hash," "five very common english words." All misses, because you can't predict the exact phrasing.
 
-The Rust bigram search found the answer in 27 minutes.
+2. **Corpus search** (45M): Every 5-word sliding window from 2 million English sentences ([Tatoeba](https://tatoeba.org/) corpus), with case/punctuation variants, run through hashcat on the GPU. Exhausted the search space with no match.
+
+3. **[Brute force over top-96 English words](https://github.com/panozzaj/crack5/commit/540b38a)** (65B): A Rust program trying every combination of the 96 most common English words with capitalization and punctuation. Finished in 5 minutes on an M3 Max after [single-block SHA-256](https://github.com/panozzaj/crack5/commit/b62fb82) and [inline padding](https://github.com/panozzaj/crack5/commit/ca00a36) optimizations brought it to 435M hashes/sec. No match. Not all the words were in the top 96.
+
+## What worked
+
+**Bigram-constrained search.** Instead of trying every 5-word combination (trillions), we built a bigram model from the Tatoeba corpus: for each word, which words actually follow it in real English? "you" is often followed by "are," "can," "will," but not by most words.
+
+We only generated 5-word chains where each consecutive pair appeared together at least twice in the corpus. This cut the search space from 300^5 = 24 trillion to roughly 175 billion plausible chains. A Rust program with 14 parallel threads on an M3 Max found the answer in 27 minutes.
 
 ## GPU acceleration
 
