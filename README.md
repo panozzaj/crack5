@@ -10,7 +10,16 @@ baa30e7fba2268d9eb92ffedad0dabb81ee40d402c23239ee3fdb6f09651eeb2
 
 ## Why it's hard
 
-SHA-256 has no "getting warmer" signal. Changing one character, even `.` to `?`, completely scrambles the output. The only approach is guess-and-check: hash a candidate and compare. Even with just 5 "common" words, the search space is large: 200 common words to the fifth power is 320 billion combinations, before you consider capitalization and punctuation variants.
+SHA-256 has no "getting warmer" signal. Changing one character, even `.` to `?`, completely scrambles the output. The only approach is guess-and-check: hash a candidate and compare. Even verifying a known answer is tricky — `echo "hello"` and `echo -n "hello"` produce completely different hashes because `echo` appends a trailing newline:
+
+```
+$ echo "hello" | sha256sum
+5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03
+$ echo -n "hello" | sha256sum
+2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+```
+
+Even with just 5 "common" words, the search space is large: 200 common words to the fifth power is 320 billion combinations, before you consider capitalization and punctuation variants.
 
 ## What didn't work
 
