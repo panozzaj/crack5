@@ -2,13 +2,11 @@
 
 Cracking a SHA-256 hash whose input was described as "5 very common English words."
 
-Someone on Bluesky posted this hash and said the input was grammatically correct, very short, and "probably been said many times":
+In a Bluesky thread about a leaked cryptography paper title, [simias posted this hash](https://bsky.app/profile/svkt.eu/post/3n3keaxmagk2c) and said the input was "5 very common English words," grammatically correct, very short, and "probably been said many times":
 
 ```
 baa30e7fba2268d9eb92ffedad0dabb81ee40d402c23239ee3fdb6f09651eeb2
 ```
-
-The answer turned out to be `You are wrong and dumb.`
 
 ## How it works
 
