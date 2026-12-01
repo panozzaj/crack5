@@ -14,17 +14,19 @@ SHA-256 has no "getting warmer" signal. Changing one character, even `.` to `?`,
 
 ## What didn't work
 
-1. **Hand-crafted guesses** (~100K): Hundreds of skeptical/crypto-themed phrases like "it is not that easy," "you cannot crack this hash," "five very common english words." All misses, because you can't predict the exact phrasing.
+1. **Hand-crafted guesses** (~100K): We tried hundreds of skeptical/crypto-themed phrases given the context of the discussion: "it is not that easy," "you cannot crack this hash," "five very common english words," "this is not a threat," etc. All misses, because you can't predict the exact phrasing.
 
-2. **Corpus search** (45M): Every 5-word sliding window from 2 million English sentences ([Tatoeba](https://tatoeba.org/) corpus), with case/punctuation variants, run through hashcat on the GPU. Exhausted the search space with no match.
+2. **Corpus search** (45M): We took every 5-word sliding window from 2 million English sentences ([Tatoeba](https://tatoeba.org/) corpus). For example, "I think you are wrong about that" yields the windows "I think you are wrong," "think you are wrong about," "you are wrong about that." Each window was tested with case/punctuation variants and run through hashcat on the GPU. Exhausted the search space with no match — the exact phrase wasn't in the corpus as a contiguous window.
 
-3. **[Brute force over top-96 English words](https://github.com/panozzaj/crack5/commit/540b38a)** (65B): A Rust program trying every combination of the 96 most common English words with capitalization and punctuation. Finished in 5 minutes on an M3 Max after [single-block SHA-256](https://github.com/panozzaj/crack5/commit/b62fb82) and [inline padding](https://github.com/panozzaj/crack5/commit/ca00a36) optimizations brought it to 435M hashes/sec. No match. Not all the words were in the top 96.
+3. **[Brute force over top-96 English words](https://github.com/panozzaj/crack5/commit/540b38a)** (65B): The 96 most common English words (a, about, after, all, also, an, and, ... you) give 96^5 = 8.15 billion combinations. With 8 variants each (capitalized/lowercase × four punctuation), that's 65 billion candidates. A Rust program finished in 5 minutes on an M3 Max after [single-block SHA-256](https://github.com/panozzaj/crack5/commit/b62fb82) and [inline padding](https://github.com/panozzaj/crack5/commit/ca00a36) optimizations brought it to 435M hashes/sec. No match. Not all the words were in the top 96.
 
 ## What worked
 
-**Bigram-constrained search.** Instead of trying every 5-word combination (trillions), we built a bigram model from the Tatoeba corpus: for each word, which words actually follow it in real English? "you" is often followed by "are," "can," "will," but not by most words.
+**Bigram-constrained search.** Instead of trying every 5-word combination (trillions), we built a bigram model from the Tatoeba corpus: for each word, which words actually follow it in real English?
 
-We only generated 5-word chains where each consecutive pair appeared together at least twice in the corpus. This cut the search space from 300^5 = 24 trillion to roughly 175 billion plausible chains. Each chain was tested in lowercase and with the first letter capitalized, with four suffix variants (none, `.`, `!`, `?`) — 8 hashes per chain. A Rust program with 14 parallel threads on an M3 Max found the answer in 27 minutes.
+For example, "you" has 257 followers in the corpus (have, know, think, want, can, are, ...) out of 300 words in the vocabulary. "are" has 187 followers (you, the, not, a, in, ...). Most word pairs never appear together, so requiring each consecutive pair to be a real bigram prunes most of the space.
+
+We walked all valid 5-word chains through this bigram graph. This cut the search space from 300^5 = 24 trillion to roughly 175 billion plausible chains. Each chain was tested in lowercase and with the first letter capitalized, with four suffix variants (none, `.`, `!`, `?`) — 8 hashes per chain. A Rust program with 14 parallel threads on an M3 Max found the answer in 27 minutes.
 
 ## GPU acceleration
 
