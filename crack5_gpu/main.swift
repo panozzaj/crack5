@@ -161,15 +161,15 @@ let resultBuf = device.makeBuffer(
 memset(resultBuf.contents(), 0, 8 * MemoryLayout<UInt32>.stride)
 
 // --- Dispatch ---
-// Each thread handles one combo × all 8 variants (4 suffixes × 2 caps)
-let totalCombos: UInt64 = N * N * N * N * N
-let totalHashes: UInt64 = totalCombos * 8
-let batchSize: UInt64 = 64 * 1024 * 1024  // 64M threads (combos) per batch
-let numBatches: UInt64 = (totalCombos + batchSize - 1) / batchSize
+// Each thread owns a 4-word prefix and loops word5 × 8 variants internally
+let totalPrefixes: UInt64 = N * N * N * N
+let totalHashes: UInt64 = totalPrefixes * N * 8
+let batchSize: UInt64 = min(totalPrefixes, 16 * 1024 * 1024)  // up to 16M prefix threads per batch
+let numBatches: UInt64 = (totalPrefixes + batchSize - 1) / batchSize
 let tgSize = min(pipeline.maxTotalThreadsPerThreadgroup, 256)
 
-print("Words: \(words.count), combos: \(totalCombos), total hashes: \(totalHashes)")
-print("Batch size: \(batchSize / 1_000_000)M combos, batches: \(numBatches)")
+print("Words: \(words.count), prefixes: \(totalPrefixes), total hashes: \(totalHashes)")
+print("Batch size: \(batchSize / 1_000_000)M prefixes, batches: \(numBatches)")
 print("")
 
 let start = CFAbsoluteTimeGetCurrent()
@@ -177,7 +177,7 @@ var found = false
 
 for batch: UInt64 in 0..<numBatches {
     var batchOffset: UInt64 = batch * batchSize
-    let threads = Int(min(batchSize, totalCombos - batchOffset))
+    let threads = Int(min(batchSize, totalPrefixes - batchOffset))
 
     guard let cmdBuf = queue.makeCommandBuffer(),
           let enc = cmdBuf.makeComputeCommandEncoder() else { continue }
@@ -216,7 +216,7 @@ for batch: UInt64 in 0..<numBatches {
         phrase += suffixes[variant % 4]
 
         let elapsed = CFAbsoluteTimeGetCurrent() - start
-        let hashesDone = (Double(batchOffset) + Double(threads)) * 8
+        let hashesDone = (Double(batchOffset) + Double(threads)) * Double(N) * 8
         print(String(format: "FOUND: '%@' after %.3fs (%.1fM/s)",
                      phrase, elapsed, hashesDone / elapsed / 1e6))
         found = true
@@ -226,8 +226,8 @@ for batch: UInt64 in 0..<numBatches {
     // Progress (report in hashes, not combos, for comparison with CPU)
     if batch % 20 == 0 || batch == numBatches - 1 {
         let elapsed = CFAbsoluteTimeGetCurrent() - start
-        let comboDone = Double(batchOffset + UInt64(threads))
-        let hashesDone = comboDone * 8
+        let prefixDone = Double(batchOffset + UInt64(threads))
+        let hashesDone = prefixDone * Double(N) * 8
         let rate = hashesDone / elapsed
         let remaining = Double(totalHashes) - hashesDone
         let eta = remaining / rate

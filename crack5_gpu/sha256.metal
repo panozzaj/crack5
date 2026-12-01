@@ -20,15 +20,12 @@ constant uint K[64] = {
     0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
 };
 
-// Vocabulary size as function constant — compiler replaces div/mod with multiply-shift
 constant uint NW [[function_constant(0)]];
 
 inline uint rotr(uint x, uint n) {
     return (x >> n) | (x << (32 - n));
 }
 
-// Cheaper ch: g ^ (e & (f ^ g)) — 3 ops instead of 4
-// Cheaper maj: (a & b) ^ (c & (a ^ b)) — 4 ops instead of 5
 inline void sha256_compress(thread uint W[16], thread uint& a, thread uint& b,
                             thread uint& c, thread uint& d, thread uint& e,
                             thread uint& f, thread uint& g, thread uint& h) {
@@ -56,8 +53,13 @@ inline void sha256_compress(thread uint W[16], thread uint& a, thread uint& b,
     }
 }
 
-// Each thread handles one 5-word combo × 8 variants (4 suffixes × 2 caps).
-// Builds W[16] directly from word bytes — no intermediate byte buffer.
+// Helper: pack bytes into W array at current position
+inline void pack_byte(thread uint W[16], thread uint& wi, thread uint& shift, uchar b) {
+    W[wi] |= ((uint)b) << shift;
+    if (shift == 0) { wi++; shift = 24; } else shift -= 8;
+}
+
+// Each thread owns a 4-word prefix and loops word5 × 8 variants = 768 hashes.
 kernel void sha256_crack(
     constant uchar*  word_data    [[buffer(0)]],
     constant uint*   word_info    [[buffer(1)]],
@@ -68,126 +70,114 @@ kernel void sha256_crack(
 ) {
     if (atomic_load_explicit(&result[0], memory_order_relaxed)) return;
 
-    ulong combo = (ulong)gid + batch_offset;
+    ulong prefix_id = (ulong)gid + batch_offset;
+    ulong max_prefixes = (ulong)NW * NW * NW * NW;
+    if (prefix_id >= max_prefixes) return;
 
-    ulong max_combos = (ulong)NW * NW * NW * NW * NW;
-    if (combo >= max_combos) return;
+    uint pidx[4];
+    pidx[3] = (uint)(prefix_id % NW); prefix_id /= NW;
+    pidx[2] = (uint)(prefix_id % NW); prefix_id /= NW;
+    pidx[1] = (uint)(prefix_id % NW); prefix_id /= NW;
+    pidx[0] = (uint)(prefix_id);
 
-    uint idx[5];
-    idx[4] = (uint)(combo % NW); combo /= NW;
-    idx[3] = (uint)(combo % NW); combo /= NW;
-    idx[2] = (uint)(combo % NW); combo /= NW;
-    idx[1] = (uint)(combo % NW); combo /= NW;
-    idx[0] = (uint)(combo);
-
-    // Build W[16] directly — pack bytes into big-endian uint32 words
-    uint W[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    uint wi = 0;      // current W index
-    uint shift = 24;  // bit position for next byte (24, 16, 8, 0)
-    uint total_bytes = 0;
-
+    // Build prefix "word0 word1 word2 word3 " (including trailing space)
+    uint W_pfx[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+    uint pfx_wi = 0, pfx_shift = 24;
     uchar first_byte = 0;
 
-    for (int w = 0; w < 5; w++) {
-        if (w > 0) {
-            W[wi] |= ((uint)' ') << shift;
-            total_bytes++;
-            if (shift == 0) { wi++; shift = 24; } else shift -= 8;
-        }
-        uint info = word_info[idx[w]];
+    for (int w = 0; w < 4; w++) {
+        if (w > 0) pack_byte(W_pfx, pfx_wi, pfx_shift, ' ');
+        uint info = word_info[pidx[w]];
         uint wo = info >> 16;
         uint wl = info & 0xFFFF;
         for (uint j = 0; j < wl; j++) {
             uchar b = word_data[wo + j];
-            if (total_bytes == 0) first_byte = b;
-            W[wi] |= ((uint)b) << shift;
-            total_bytes++;
-            if (shift == 0) { wi++; shift = 24; } else shift -= 8;
+            if (w == 0 && j == 0) first_byte = b;
+            pack_byte(W_pfx, pfx_wi, pfx_shift, b);
         }
     }
+    pack_byte(W_pfx, pfx_wi, pfx_shift, ' ');
+    uint pfx_len = 0;
+    for (int w = 0; w < 4; w++) pfx_len += (word_info[pidx[w]] & 0xFFFF) + 1;
 
-    uint base_len = total_bytes;
-    uchar first_lower = first_byte;
-    uchar first_upper = (first_lower >= 'a' && first_lower <= 'z') ? first_lower - 32 : first_lower;
-    bool has_cap_variant = (first_lower != first_upper);
-
-    // The first byte occupies bits 31-24 of W[0]
-    uint w0_lower = W[0];
-    uint w0_upper = has_cap_variant ? (W[0] ^ (0x20u << 24)) : W[0];
+    uchar first_upper = (first_byte >= 'a' && first_byte <= 'z') ? first_byte - 32 : first_byte;
+    bool has_cap = (first_byte != first_upper);
+    uint w0_lower = W_pfx[0];
+    uint w0_upper = has_cap ? (W_pfx[0] ^ (0x20u << 24)) : W_pfx[0];
 
     uint target0 = target[0];
 
-    // For suffix variants, we modify the byte at position base_len
-    // which is in W[base_len/4] at shift position (3 - base_len%4) * 8
-    uint suf_wi = base_len / 4;
-    uint suf_shift = (3 - (base_len % 4)) * 8;
+    // Loop over all word5 values
+    for (uint w5 = 0; w5 < NW; w5++) {
+        if (atomic_load_explicit(&result[0], memory_order_relaxed)) return;
 
-    // Precompute the padding byte (0x80) positions for no-suffix and with-suffix cases
-    uint pad_wi_nosuf = base_len / 4;
-    uint pad_shift_nosuf = (3 - (base_len % 4)) * 8;
-    uint pad_wi_suf = (base_len + 1) / 4;
-    uint pad_shift_suf = (3 - ((base_len + 1) % 4)) * 8;
+        uint info5 = word_info[w5];
+        uint wo5 = info5 >> 16;
+        uint wl5 = info5 & 0xFFFF;
 
-    // Length in bits for no-suffix and with-suffix
-    uint len_nosuf = base_len * 8;
-    uint len_suf = (base_len + 1) * 8;
+        // Build full W: prefix + word5
+        uint W_full[16];
+        for (int i = 0; i < 16; i++) W_full[i] = W_pfx[i];
+        uint wi = pfx_wi, shift = pfx_shift;
+        for (uint j = 0; j < wl5; j++) {
+            W_full[wi] |= ((uint)word_data[wo5 + j]) << shift;
+            if (shift == 0) { wi++; shift = 24; } else shift -= 8;
+        }
 
-    // Save the base W (before suffix/padding/caps modifications)
-    // sha256_compress modifies W in-place, so we must restore before each hash
-    uint W_base[16];
-    for (int i = 0; i < 16; i++) W_base[i] = W[i];
+        uint base_len = pfx_len + wl5;
+        uint suf_wi = base_len / 4;
+        uint suf_shift = (3 - (base_len % 4)) * 8;
+        uint pad_wi_suf = (base_len + 1) / 4;
+        uint pad_shift_suf = (3 - ((base_len + 1) % 4)) * 8;
 
-    for (int cap = 0; cap < 2; cap++) {
-        if (cap == 1 && !has_cap_variant) continue;
+        for (int cap = 0; cap < 2; cap++) {
+            if (cap == 1 && !has_cap) continue;
 
-        for (int s = 0; s < 4; s++) {
-            // Restore W from base
-            for (int i = 0; i < 16; i++) W[i] = W_base[i];
+            for (int s = 0; s < 4; s++) {
+                uint W[16];
+                for (int i = 0; i < 16; i++) W[i] = W_full[i];
 
-            // Set capitalization
-            W[0] = (cap == 0) ? w0_lower : w0_upper;
+                W[0] = (cap == 0) ? w0_lower : w0_upper;
 
-            if (s > 0) {
-                uchar suf_char = (s == 1) ? '.' : (s == 2) ? '!' : '?';
-                W[suf_wi] |= ((uint)suf_char) << suf_shift;
-                W[pad_wi_suf] |= 0x80u << pad_shift_suf;
-                W[15] = len_suf;
-            } else {
-                W[pad_wi_nosuf] |= 0x80u << pad_shift_nosuf;
-                W[15] = len_nosuf;
+                if (s > 0) {
+                    uchar suf_char = (s == 1) ? '.' : (s == 2) ? '!' : '?';
+                    W[suf_wi] |= ((uint)suf_char) << suf_shift;
+                    W[pad_wi_suf] |= 0x80u << pad_shift_suf;
+                    W[15] = (base_len + 1) * 8;
+                } else {
+                    W[suf_wi] |= 0x80u << suf_shift;
+                    W[15] = base_len * 8;
+                }
+
+                uint a = 0x6a09e667, b = 0xbb67ae85, c = 0x3c6ef372, d = 0xa54ff53a;
+                uint e = 0x510e527f, f = 0x9b05688c, g = 0x1f83d9ab, h = 0x5be0cd19;
+
+                sha256_compress(W, a, b, c, d, e, f, g, h);
+
+                a += 0x6a09e667;
+                if (a != target0) continue;
+                b += 0xbb67ae85;
+                if (b != target[1]) continue;
+                c += 0x3c6ef372; d += 0xa54ff53a;
+                e += 0x510e527f; f += 0x9b05688c;
+                g += 0x1f83d9ab; h += 0x5be0cd19;
+
+                if (c != target[2] || d != target[3] || e != target[4] ||
+                    f != target[5] || g != target[6] || h != target[7]) continue;
+
+                uint variant = cap * 4 + s;
+                uint exp = 0;
+                if (atomic_compare_exchange_weak_explicit(&result[0], &exp, 1,
+                        memory_order_relaxed, memory_order_relaxed)) {
+                    atomic_store_explicit(&result[1], pidx[0], memory_order_relaxed);
+                    atomic_store_explicit(&result[2], pidx[1], memory_order_relaxed);
+                    atomic_store_explicit(&result[3], pidx[2], memory_order_relaxed);
+                    atomic_store_explicit(&result[4], pidx[3], memory_order_relaxed);
+                    atomic_store_explicit(&result[5], w5, memory_order_relaxed);
+                    atomic_store_explicit(&result[6], variant, memory_order_relaxed);
+                }
+                return;
             }
-
-            uint a = 0x6a09e667, b = 0xbb67ae85, c = 0x3c6ef372, d = 0xa54ff53a;
-            uint e = 0x510e527f, f = 0x9b05688c, g = 0x1f83d9ab, h = 0x5be0cd19;
-
-            sha256_compress(W, a, b, c, d, e, f, g, h);
-
-            a += 0x6a09e667;
-            if (a != target0) continue;
-            b += 0xbb67ae85;
-            if (b != target[1]) continue;
-            c += 0x3c6ef372;
-            d += 0xa54ff53a;
-            e += 0x510e527f;
-            f += 0x9b05688c;
-            g += 0x1f83d9ab;
-            h += 0x5be0cd19;
-
-            if (c != target[2] || d != target[3] || e != target[4] ||
-                f != target[5] || g != target[6] || h != target[7]) continue;
-
-            uint variant = cap * 4 + s;
-            uint exp = 0;
-            if (atomic_compare_exchange_weak_explicit(&result[0], &exp, 1,
-                    memory_order_relaxed, memory_order_relaxed)) {
-                atomic_store_explicit(&result[1], idx[0], memory_order_relaxed);
-                atomic_store_explicit(&result[2], idx[1], memory_order_relaxed);
-                atomic_store_explicit(&result[3], idx[2], memory_order_relaxed);
-                atomic_store_explicit(&result[4], idx[3], memory_order_relaxed);
-                atomic_store_explicit(&result[5], idx[4], memory_order_relaxed);
-                atomic_store_explicit(&result[6], variant, memory_order_relaxed);
-            }
-            return;
         }
     }
 }
