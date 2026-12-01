@@ -61,7 +61,12 @@ do {
     fatalError("Metal shader compile error: \(error)")
 }
 
-guard let function = library.makeFunction(name: "sha256_crack") else {
+// Set vocabulary size as function constant (avoids expensive runtime division)
+let constantValues = MTLFunctionConstantValues()
+var numWordsConst = UInt32(words.count)
+constantValues.setConstantValue(&numWordsConst, type: .uint, index: 0)
+
+guard let function = try? library.makeFunction(name: "sha256_crack", constantValues: constantValues) else {
     fatalError("Kernel function 'sha256_crack' not found")
 }
 
@@ -182,10 +187,7 @@ for batch: UInt64 in 0..<numBatches {
     enc.setBuffer(wordInfoBuf, offset: 0, index: 1)
     enc.setBuffer(targetBuf, offset: 0, index: 2)
     enc.setBuffer(resultBuf, offset: 0, index: 3)
-
-    var nw = UInt32(words.count)
-    enc.setBytes(&nw, length: 4, index: 4)
-    enc.setBytes(&batchOffset, length: 8, index: 5)
+    enc.setBytes(&batchOffset, length: 8, index: 4)
 
     enc.dispatchThreads(
         MTLSize(width: threads, height: 1, depth: 1),

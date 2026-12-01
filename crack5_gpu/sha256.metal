@@ -20,18 +20,23 @@ constant uint K[64] = {
     0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
 };
 
+// Vocabulary size as function constant — compiler replaces div/mod with multiply-shift
+constant uint NW [[function_constant(0)]];
+
 inline uint rotr(uint x, uint n) {
     return (x >> n) | (x << (32 - n));
 }
 
+// Cheaper ch: g ^ (e & (f ^ g)) — 3 ops instead of 4
+// Cheaper maj: (a & b) ^ (c & (a ^ b)) — 4 ops instead of 5
 inline void sha256_compress(thread uint W[16], thread uint& a, thread uint& b,
                             thread uint& c, thread uint& d, thread uint& e,
                             thread uint& f, thread uint& g, thread uint& h) {
     for (int i = 0; i < 16; i++) {
         uint S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        uint T1 = h + S1 + ((e & f) ^ (~e & g)) + K[i] + W[i];
+        uint T1 = h + S1 + (g ^ (e & (f ^ g))) + K[i] + W[i];
         uint S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        uint T2 = S0 + ((a & b) ^ (a & c) ^ (b & c));
+        uint T2 = S0 + ((a & b) ^ (c & (a ^ b)));
         h = g; g = f; f = e; e = d + T1;
         d = c; c = b; b = a; a = T1 + T2;
     }
@@ -43,9 +48,9 @@ inline void sha256_compress(thread uint W[16], thread uint& a, thread uint& b,
                    + (rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >> 3))
                    + W[i & 15];
         uint S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        uint T1 = h + S1 + ((e & f) ^ (~e & g)) + K[i] + W[i & 15];
+        uint T1 = h + S1 + (g ^ (e & (f ^ g))) + K[i] + W[i & 15];
         uint S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        uint T2 = S0 + ((a & b) ^ (a & c) ^ (b & c));
+        uint T2 = S0 + ((a & b) ^ (c & (a ^ b)));
         h = g; g = f; f = e; e = d + T1;
         d = c; c = b; b = a; a = T1 + T2;
     }
@@ -58,23 +63,21 @@ kernel void sha256_crack(
     constant uint*   word_info    [[buffer(1)]],
     constant uint*   target       [[buffer(2)]],
     device atomic_uint* result    [[buffer(3)]],
-    constant uint&   num_words    [[buffer(4)]],
-    constant ulong&  batch_offset [[buffer(5)]],
+    constant ulong&  batch_offset [[buffer(4)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (atomic_load_explicit(&result[0], memory_order_relaxed)) return;
 
     ulong combo = (ulong)gid + batch_offset;
-    uint N = num_words;
 
-    ulong max_combos = (ulong)N * N * N * N * N;
+    ulong max_combos = (ulong)NW * NW * NW * NW * NW;
     if (combo >= max_combos) return;
 
     uint idx[5];
-    idx[4] = (uint)(combo % N); combo /= N;
-    idx[3] = (uint)(combo % N); combo /= N;
-    idx[2] = (uint)(combo % N); combo /= N;
-    idx[1] = (uint)(combo % N); combo /= N;
+    idx[4] = (uint)(combo % NW); combo /= NW;
+    idx[3] = (uint)(combo % NW); combo /= NW;
+    idx[2] = (uint)(combo % NW); combo /= NW;
+    idx[1] = (uint)(combo % NW); combo /= NW;
     idx[0] = (uint)(combo);
 
     // Build W[16] directly — pack bytes into big-endian uint32 words
