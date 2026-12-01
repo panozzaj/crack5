@@ -1,6 +1,8 @@
 import Foundation
 import Metal
 
+setbuf(stdout, nil)  // disable buffering so output appears immediately in pipes
+
 let TARGET_HEX = "baa30e7fba2268d9eb92ffedad0dabb81ee40d402c23239ee3fdb6f09651eeb2"
 
 func hexToUInt32BE(_ hex: String) -> [UInt32] {
@@ -17,10 +19,13 @@ func hexToUInt32BE(_ hex: String) -> [UInt32] {
 // --- Parse args ---
 var testMode = false
 var debugMode = false
+var bigramMode = false
 var wordFile = "../crack5/bench_words.txt"
+var bigramFile = "../tmp/bigrams.txt"
 for arg in CommandLine.arguments.dropFirst() {
     if arg == "--test" { testMode = true }
     else if arg == "--debug" { debugMode = true }
+    else if arg == "--bigram" { bigramMode = true; wordFile = "../tmp/vocab_extended.txt" }
     else { wordFile = arg }
 }
 
@@ -138,7 +143,7 @@ if debugMode {
     exit(allPass ? 0 : 1)
 }
 
-// --- Create buffers ---
+// --- Create shared buffers (used by all modes) ---
 let wordDataBuf = device.makeBuffer(
     bytes: wordData.isEmpty ? [UInt8(0)] : wordData,
     length: max(wordData.count, 1),
@@ -155,6 +160,159 @@ let targetBuf = device.makeBuffer(
     length: 8 * MemoryLayout<UInt32>.stride,
     options: .storageModeShared)!
 
+// --- Bigram mode ---
+if bigramMode {
+    let bigramContent = try! String(contentsOfFile: bigramFile, encoding: .utf8)
+    let wordToIdx = Dictionary(uniqueKeysWithValues: words.enumerated().map { ($1, $0) })
+
+    // Build follower graph (CSR format)
+    var followers: [[Int]] = Array(repeating: [], count: words.count)
+    for line in bigramContent.split(separator: "\n") {
+        let parts = line.split(separator: "\t")
+        if parts.count >= 2, let i = wordToIdx[String(parts[0])], let j = wordToIdx[String(parts[1])] {
+            followers[i].append(j)
+        }
+    }
+
+    // CSR: follower_start[i..i+1] indexes into follower_flat
+    var followerStart = [UInt32]()
+    var followerFlat = [UInt16]()
+    for i in 0..<words.count {
+        followerStart.append(UInt32(followerFlat.count))
+        for j in followers[i] { followerFlat.append(UInt16(j)) }
+    }
+    followerStart.append(UInt32(followerFlat.count))
+
+    // Enumerate all valid (w1, w2, w3) trigrams
+    var trigrams = [UInt16]()
+    for w1 in 0..<words.count where !followers[w1].isEmpty {
+        for w2 in followers[w1] where !followers[w2].isEmpty {
+            for w3 in followers[w2] where !followers[w3].isEmpty {
+                trigrams.append(UInt16(w1))
+                trigrams.append(UInt16(w2))
+                trigrams.append(UInt16(w3))
+            }
+        }
+    }
+    let numTrigrams = trigrams.count / 3
+
+    // Flatten trigrams into 4-tuples: for each (w1,w2,w3), expand w4 from followers(w3)
+    // This moves the w4 loop to CPU so the GPU only has a single-level w5 loop
+    var tuples = [UInt16]()  // packed (w1,w2,w3,w4) × N
+    var totalHashes: UInt64 = 0
+    for i in stride(from: 0, to: trigrams.count, by: 3) {
+        let w1 = trigrams[i], w2 = trigrams[i+1], w3 = Int(trigrams[i+2])
+        for w4 in followers[w3] {
+            tuples.append(w1)
+            tuples.append(w2)
+            tuples.append(trigrams[i+2])
+            tuples.append(UInt16(w4))
+            totalHashes += UInt64(followers[w4].count) * 8
+        }
+    }
+    let numTuples = tuples.count / 4
+
+    print("Bigram mode: \(words.count) words, \(followerFlat.count) bigram pairs")
+    print("4-tuples: \(numTuples), total hashes: \(totalHashes)")
+    print("Tuple buffer: \(tuples.count * 2 / 1_000_000) MB")
+
+    // Create bigram kernel pipeline
+    guard let bigramFn = library.makeFunction(name: "sha256_crack_bigram") else {
+        fatalError("sha256_crack_bigram kernel not found")
+    }
+    let bigramPipeline = try! device.makeComputePipelineState(function: bigramFn)
+    let bigramTgSize = min(bigramPipeline.maxTotalThreadsPerThreadgroup, 256)
+
+    // GPU buffers
+    let tupleBuf = device.makeBuffer(bytes: tuples, length: tuples.count * 2, options: .storageModeShared)!
+    let fStartBuf = device.makeBuffer(bytes: followerStart, length: followerStart.count * 4, options: .storageModeShared)!
+    let fDataBuf = device.makeBuffer(bytes: followerFlat, length: max(followerFlat.count * 2, 1), options: .storageModeShared)!
+
+    let resultBuf = device.makeBuffer(length: 8 * 4, options: .storageModeShared)!
+    memset(resultBuf.contents(), 0, 8 * 4)
+
+    let batchSize = min(numTuples, 4 * 1024 * 1024)
+    let numBatches = (numTuples + batchSize - 1) / batchSize
+    let avgWork = numTuples > 0 ? totalHashes / UInt64(numTuples) : 0
+
+    print("Batch size: \(batchSize / 1024)K tuples, batches: \(numBatches)")
+    print("")
+
+    let start = CFAbsoluteTimeGetCurrent()
+    var found = false
+
+    for batch in 0..<numBatches {
+        var batchOffset = UInt64(batch * batchSize)
+        let threads = min(batchSize, numTuples - batch * batchSize)
+
+        guard let cmdBuf = queue.makeCommandBuffer(),
+              let enc = cmdBuf.makeComputeCommandEncoder() else { continue }
+
+        enc.setComputePipelineState(bigramPipeline)
+        enc.setBuffer(wordDataBuf, offset: 0, index: 0)
+        enc.setBuffer(wordInfoBuf, offset: 0, index: 1)
+        enc.setBuffer(targetBuf, offset: 0, index: 2)
+        enc.setBuffer(resultBuf, offset: 0, index: 3)
+        enc.setBytes(&batchOffset, length: 8, index: 4)
+        enc.setBuffer(tupleBuf, offset: 0, index: 5)
+        enc.setBuffer(fStartBuf, offset: 0, index: 6)
+        enc.setBuffer(fDataBuf, offset: 0, index: 7)
+
+        enc.dispatchThreads(
+            MTLSize(width: threads, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: bigramTgSize, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+
+        if let error = cmdBuf.error {
+            print("GPU error batch \(batch): \(error)")
+            break
+        }
+
+        let rp = resultBuf.contents().bindMemory(to: UInt32.self, capacity: 8)
+        if rp[0] != 0 {
+            let indices = (1...5).map { Int(rp[$0]) }
+            let variant = Int(rp[6])
+            var phrase = indices.map { words[$0] }.joined(separator: " ")
+            if variant >= 4 {
+                let first = phrase.removeFirst()
+                phrase = String(first).uppercased() + phrase
+            }
+            let suffixes = ["", ".", "!", "?"]
+            phrase += suffixes[variant % 4]
+
+            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            let hashesEst = (Double(batchOffset) + Double(threads)) * Double(avgWork)
+            print(String(format: "\nFOUND: '%@' after %.1fs (~%.0fM/s)",
+                         phrase, elapsed, hashesEst / elapsed / 1e6))
+            found = true
+            break
+        }
+
+        if batch % 10 == 0 || batch == numBatches - 1 {
+            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            let tuplesDone = Double(min((batch + 1) * batchSize, numTuples))
+            let pct = tuplesDone / Double(numTuples) * 100
+            let hashesEst = tuplesDone * Double(avgWork)
+            let rate = hashesEst / elapsed
+            let eta = (Double(totalHashes) - hashesEst) / max(rate, 1)
+            print(String(format: "  Batch %d/%d (%.1f%%)  ~%.0fM/s  %.0fs elapsed  ETA ~%.0fs",
+                         batch, numBatches, min(pct, 100), rate / 1e6, elapsed, eta))
+        }
+    }
+
+    if !found {
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        let rate = Double(totalHashes) / elapsed
+        print(String(format: "\nExhausted %llu hashes in %.1fs (%.1fM/s), no match",
+                     totalHashes, elapsed, rate / 1e6))
+    }
+    exit(found ? 0 : 1)
+}
+
+// --- Brute-force mode buffers ---
 let resultBuf = device.makeBuffer(
     length: 8 * MemoryLayout<UInt32>.stride,
     options: .storageModeShared)!
