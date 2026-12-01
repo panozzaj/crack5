@@ -24,7 +24,7 @@ SHA-256 has no "getting warmer" signal. Changing one character, even `.` to `?`,
 
 **Bigram-constrained search.** Instead of trying every 5-word combination (trillions), we built a bigram model from the Tatoeba corpus: for each word, which words actually follow it in real English? "you" is often followed by "are," "can," "will," but not by most words.
 
-We only generated 5-word chains where each consecutive pair appeared together at least twice in the corpus. This cut the search space from 300^5 = 24 trillion to roughly 175 billion plausible chains. A Rust program with 14 parallel threads on an M3 Max found the answer in 27 minutes.
+We only generated 5-word chains where each consecutive pair appeared together at least twice in the corpus. This cut the search space from 300^5 = 24 trillion to roughly 175 billion plausible chains. Each chain was tested in lowercase and with the first letter capitalized, with four suffix variants (none, `.`, `!`, `?`) — 8 hashes per chain. A Rust program with 14 parallel threads on an M3 Max found the answer in 27 minutes.
 
 ## GPU acceleration
 
